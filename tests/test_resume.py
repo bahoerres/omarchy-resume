@@ -560,6 +560,24 @@ class ClaudeTitleAndMatchTest(unittest.TestCase):
                 path = self.write_session(Path(raw), [{**self.user("run the nightly check"), **extra}])
                 self.assertEqual(R.ClaudeAdapter()._summarize(path)["automated"], expected, extra)
 
+    def test_tool_output_is_not_a_turn_and_prompts_count_the_whole_file(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tool = {**self.user("TOOL OUTPUT TEXT"), "toolUseResult": {"stdout": "x"}}
+            records = [self.user(f"prompt {n}") for n in range(150)] + [tool]
+            path = self.write_session(Path(raw), records)
+            adapter = R.ClaudeAdapter()
+            self.assertEqual(adapter._summarize(path)["messageCount"], 150)
+            self.assertNotIn("TOOL OUTPUT TEXT", adapter._preview_around(path, ["prompt", "149"], 24, 1200))
+
+    def test_unmatched_session_goes_to_the_focused_herdr_workspace(self) -> None:
+        workspaces = [
+            {"workspace_id": "w1", "label": "personal", "focused": False},
+            {"workspace_id": "w2", "label": "ops", "focused": True},
+        ]
+        self.assertIsNone(R.pick_herdr_workspace(workspaces, "/home/someone/notes"))
+        self.assertEqual(R.focused_herdr_workspace(workspaces)["workspace_id"], "w2")
+        self.assertIsNone(R.focused_herdr_workspace([{"workspace_id": "w1", "focused": False}]))
+
     def test_preview_opens_one_turn_before_the_match(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             records = [self.user(f"filler turn {n}") for n in range(30)]

@@ -525,7 +525,7 @@ def signature_mtime_ns(signature: list[list[Any]]) -> int:
 
 class SessionIndex:
     # Bump when a summary's contents change, so stale cached records are dropped.
-    VERSION = 3
+    VERSION = 4
 
     def __init__(self, path: Path):
         self.path = path
@@ -719,6 +719,17 @@ def claude_recorded_title(path: Path, head: str = "", tail_bytes: int = 256_000)
     return custom or ai or head
 
 
+def claude_prompt_count(path: Path) -> int:
+    """Prompts in the whole transcript, counted on raw bytes so a large file
+    costs one read and no parsing. Tool results are stored as user records too
+    and are left out. Returns -1 if the file cannot be read."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return -1
+    return max(0, data.count(b'"type":"user"') - data.count(b'"toolUseResult":'))
+
+
 def match_position(text: str, words: list[str]) -> int:
     """Where the first of `words` sits in `text` if all of them occur, else -1."""
     lowered = text.lower()
@@ -783,6 +794,9 @@ class ClaudeAdapter(Adapter):
                 if not model:
                     message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
                     model = str(message.get("model") or obj.get("model") or "")
+        prompts = claude_prompt_count(path)
+        if prompts >= 0:
+            count = prompts
         stamp, iso = mtime_iso(path)
         first_prompt = title
         title = claude_recorded_title(path, recorded) or first_prompt or project_from_cwd(cwd) or session_id
@@ -823,7 +837,7 @@ class ClaudeAdapter(Adapter):
             if not isinstance(obj, dict):
                 continue
             kind = obj.get("type")
-            if kind not in {"user", "assistant"}:
+            if kind not in {"user", "assistant"} or "toolUseResult" in obj:
                 continue
             text = extract_text(obj.get("message") or obj)
             if not text or looks_like_system(text):
@@ -852,7 +866,7 @@ class ClaudeAdapter(Adapter):
                     obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if not isinstance(obj, dict) or obj.get("type") not in {"user", "assistant"}:
+                if not isinstance(obj, dict) or obj.get("type") not in {"user", "assistant"} or "toolUseResult" in obj:
                     continue
                 text = extract_text(obj.get("message") or obj)
                 if not text or looks_like_system(text):
@@ -2252,13 +2266,23 @@ def focus_herdr_client() -> bool:
     return False
 
 
+def focused_herdr_workspace(workspaces: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The workspace in view. Workspaces named by topic rather than by project
+    never match a folder, so a session opens as a tab where the person already
+    is instead of in a new workspace every time."""
+    for workspace in workspaces:
+        if workspace.get("focused") is True and workspace.get("workspace_id"):
+            return workspace
+    return None
+
+
 def place_in_herdr(session: dict[str, Any], cwd: str, title: str) -> str:
     listing = herdr_json(["workspace", "list"], session)
     workspaces = (listing.get("result") or {}).get("workspaces") or []
     if not isinstance(workspaces, list):
         workspaces = []
     workspaces = [row for row in workspaces if isinstance(row, dict)]
-    match = pick_herdr_workspace(workspaces, cwd)
+    match = pick_herdr_workspace(workspaces, cwd) or focused_herdr_workspace(workspaces)
     label = clip(title, 40)
     if match and match.get("workspace_id"):
         args = ["tab", "create", "--workspace", str(match["workspace_id"]), "--cwd", cwd, "--focus"]
