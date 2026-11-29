@@ -525,5 +525,43 @@ class AtuinSearchTest(unittest.TestCase):
         self.assertEqual(self.run_search(json.dumps(self.HITS), "m"), [])
 
 
+class ClaudeTitleAndMatchTest(unittest.TestCase):
+    def write_session(self, root: Path, records: list[dict]) -> Path:
+        project = root / "projects" / "-tmp-proj"
+        project.mkdir(parents=True)
+        path = project / "sess-1.jsonl"
+        path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records), encoding="utf-8")
+        return path
+
+    def user(self, text: str) -> dict:
+        return {"type": "user", "sessionId": "sess-1", "cwd": "/tmp/proj", "message": {"role": "user", "content": text}}
+
+    def test_recorded_title_beats_first_prompt_and_rename_beats_ai(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            path = self.write_session(Path(raw), [
+                self.user("<local-command-caveat>ignore me</local-command-caveat>"),
+                self.user("what is the first real prompt"),
+                {"type": "ai-title", "aiTitle": "ai-name", "sessionId": "sess-1"},
+                {"type": "custom-title", "customTitle": "My rename", "sessionId": "sess-1"},
+                {"type": "ai-title", "aiTitle": "ai-name-later", "sessionId": "sess-1"},
+            ])
+            record = R.ClaudeAdapter()._summarize(path)
+            self.assertEqual(record["title"], "My rename")
+            self.assertEqual(record["snippet"], "what is the first real prompt")
+
+    def test_preview_opens_one_turn_before_the_match(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            records = [self.user(f"filler turn {n}") for n in range(30)]
+            records += [self.user("the turn before"), self.user("needle and haystack together"), self.user("after")]
+            path = self.write_session(Path(raw), records)
+            adapter = R.ClaudeAdapter()
+            text = adapter._preview_around(path, ["haystack", "needle"], 24, 1200)
+            self.assertTrue(text.startswith("… 30 earlier turns not shown …"))
+            self.assertIn("the turn before", text)
+            self.assertIn("needle and haystack together", text)
+            self.assertNotIn("filler turn 29", text)
+            self.assertEqual(adapter._preview_around(path, ["absent"], 24, 1200), "")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -96,6 +96,26 @@ function relativeTime(ms, nowMs) {
   return date.toISOString().slice(0, 10)
 }
 
+// True when the letters of `needle` appear in order inside `word`, with at
+// most two letters skipped: "feshin" finds "feishin", "omahrdr" finds
+// "omaherdr". Short needles stay exact, or everything would match.
+function looseWordMatch(needle, word) {
+  if (needle.length < 4 || word.length < needle.length || word.length > needle.length + 2) return false
+  var at = 0
+  for (var i = 0; i < word.length && at < needle.length; i++) {
+    if (word.charAt(i) === needle.charAt(at)) at++
+  }
+  return at === needle.length
+}
+
+function looseMatch(needle, hay) {
+  var words = hay.split(/[^a-z0-9]+/)
+  for (var i = 0; i < words.length; i++) {
+    if (looseWordMatch(needle, words[i])) return true
+  }
+  return false
+}
+
 function filterSessions(sessions, query, source) {
   var out = []
   var needles = String(query || "").trim().toLowerCase().split(/\s+/).filter(function(part) { return part.length > 0 })
@@ -110,7 +130,7 @@ function filterSessions(sessions, query, source) {
       .join(" ").toLowerCase()
     var matched = true
     for (var n = 0; n < needles.length; n++) {
-      if (hay.indexOf(needles[n]) === -1) { matched = false; break }
+      if (hay.indexOf(needles[n]) === -1 && !looseMatch(needles[n], hay)) { matched = false; break }
     }
     if (matched) out.push(item)
   }

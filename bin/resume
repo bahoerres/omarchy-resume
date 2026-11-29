@@ -178,7 +178,18 @@ def extract_text(value: Any) -> str:
 
 def looks_like_system(text: str) -> bool:
     stripped = text.lstrip()
-    return stripped.startswith(("<system-reminder>", "<user_info>", "<environment_context>", "You are Grok", "You are Claude"))
+    return stripped.startswith((
+        "<system-reminder>",
+        "<user_info>",
+        "<environment_context>",
+        "<local-command-caveat>",
+        "<local-command-stdout>",
+        "<command-name>",
+        "<command-message>",
+        "<task-notification>",
+        "You are Grok",
+        "You are Claude",
+    ))
 
 
 def tidy_preview(text: str) -> str:
@@ -513,6 +524,9 @@ def signature_mtime_ns(signature: list[list[Any]]) -> int:
 
 
 class SessionIndex:
+    # Bump when a summary's contents change, so stale cached records are dropped.
+    VERSION = 2
+
     def __init__(self, path: Path):
         self.path = path
         self.entries: dict[str, dict[str, Any]] = {}
@@ -521,7 +535,7 @@ class SessionIndex:
 
     def _load(self) -> None:
         data = read_json(self.path)
-        if not isinstance(data, dict) or data.get("schemaVersion") != 1:
+        if not isinstance(data, dict) or data.get("schemaVersion") != SessionIndex.VERSION:
             return
         entries = data.get("entries")
         if isinstance(entries, dict):
@@ -573,7 +587,7 @@ class SessionIndex:
             return
         ensure_private_dir(self.path.parent)
         tmp = self.path.with_suffix(".tmp")
-        write_private_text(tmp, json.dumps({"schemaVersion": 1, "entries": self.entries}, ensure_ascii=False))
+        write_private_text(tmp, json.dumps({"schemaVersion": SessionIndex.VERSION, "entries": self.entries}, ensure_ascii=False))
         tmp.replace(self.path)
         try:
             os.chmod(self.path, 0o600)
@@ -673,6 +687,45 @@ class Adapter:
         return {"command": command, "cwd": session.get("cwd") or str(HOME), "id": session_id}
 
 
+def claude_recorded_title(path: Path, head: str = "", tail_bytes: int = 256_000) -> str:
+    """The name Claude Code gave a session, or the one the person gave it.
+
+    Claude writes an `ai-title` record, and a `custom-title` record after a
+    rename, and repeats them as the session grows, so the current one is near
+    the end of the file. `head` is whatever the caller already found near the
+    start, used when the tail holds none.
+    """
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - tail_bytes))
+            chunk = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return head
+    custom = ai = ""
+    for line in chunk.splitlines():
+        if '"custom-title"' not in line and '"ai-title"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("type") == "custom-title":
+            custom = str(obj.get("customTitle") or custom)
+        elif obj.get("type") == "ai-title":
+            ai = str(obj.get("aiTitle") or ai)
+    return custom or ai or head
+
+
+def match_position(text: str, words: list[str]) -> int:
+    """Where the first of `words` sits in `text` if all of them occur, else -1."""
+    lowered = text.lower()
+    spots = [lowered.find(word) for word in words]
+    return min(spots) if spots and all(spot >= 0 for spot in spots) else -1
+
+
 class ClaudeAdapter(Adapter):
     id = "claude"
     name = "Claude Code"
@@ -698,6 +751,7 @@ class ClaudeAdapter(Adapter):
         session_id = path.stem
         cwd = decode_dashed_path(path.parent.name)
         title = ""
+        recorded = ""
         model = ""
         count = 0
         for obj in iter_jsonl(path, max_lines=80, max_bytes=96_000):
@@ -706,6 +760,10 @@ class ClaudeAdapter(Adapter):
             session_id = str(obj.get("sessionId") or session_id)
             cwd = str(obj.get("cwd") or cwd)
             kind = obj.get("type")
+            if kind == "custom-title":
+                recorded = str(obj.get("customTitle") or recorded)
+            elif kind == "ai-title" and not recorded:
+                recorded = str(obj.get("aiTitle") or "")
             if kind == "user":
                 text = extract_text(obj.get("message") or obj)
                 if text and not looks_like_system(text) and not title:
@@ -718,8 +776,8 @@ class ClaudeAdapter(Adapter):
                     message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
                     model = str(message.get("model") or obj.get("model") or "")
         stamp, iso = mtime_iso(path)
-        if not title:
-            title = project_from_cwd(cwd) or session_id
+        first_prompt = title
+        title = claude_recorded_title(path, recorded) or first_prompt or project_from_cwd(cwd) or session_id
         return session_record(
             source=self.id,
             session_id=session_id,
@@ -729,14 +787,27 @@ class ClaudeAdapter(Adapter):
             updated_at=iso,
             model=model,
             message_count=count,
-            snippet=title,
+            # The first prompt stays searchable when the title is Claude's own.
+            snippet=first_prompt or title,
             source_path=str(path),
         )
 
-    def preview(self, session_id: str, *, max_turns: int = PREVIEW_TURNS, max_chars: int = 1200) -> str:
+    def preview(
+        self,
+        session_id: str,
+        *,
+        max_turns: int = PREVIEW_TURNS,
+        max_chars: int = 1200,
+        match: str = "",
+    ) -> str:
         path = self._path_for(session_id)
         if path is None:
             return ""
+        words = match.lower().split()
+        if words:
+            around = self._preview_around(path, words, max_turns, max_chars)
+            if around:
+                return around
         turns: list[tuple[str, str]] = []
         for obj in iter_jsonl(path, max_lines=400, max_bytes=400_000):
             if not isinstance(obj, dict):
@@ -749,6 +820,48 @@ class ClaudeAdapter(Adapter):
                 continue
             turns.append((kind, text))
         return format_turns(turns, max_turns=max_turns, max_chars=max_chars)
+
+    def _preview_around(self, path: Path, words: list[str], max_turns: int, max_chars: int) -> str:
+        """The transcript from just before the first turn that holds every word.
+
+        Reads the whole file, unlike the plain preview, because the match can be
+        anywhere. Lines are parsed only if they look like a turn: the bulky
+        bookkeeping records are skipped unread.
+        """
+        turns: list[tuple[str, str]] = []
+        hit = -1
+        try:
+            handle = path.open("r", encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        with handle:
+            for line in handle:
+                if '"type":"user"' not in line and '"type":"assistant"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict) or obj.get("type") not in {"user", "assistant"}:
+                    continue
+                text = extract_text(obj.get("message") or obj)
+                if not text or looks_like_system(text):
+                    continue
+                if hit < 0:
+                    spot = match_position(text, words)
+                    if spot >= 0:
+                        hit = len(turns)
+                        if spot > max_chars // 2:
+                            # Keep the passage inside the clipped turn.
+                            text = "…" + text[max(0, spot - max_chars // 4):]
+                turns.append((str(obj["type"]), text))
+                if hit >= 0 and len(turns) - hit >= max_turns:
+                    break
+        if hit < 0:
+            return ""
+        start = max(0, hit - 1)
+        shown = format_turns(turns[start : start + max_turns], max_turns=max_turns, max_chars=max_chars)
+        return (f"… {start} earlier turns not shown …\n\n" if start else "") + shown
 
     def _path_for(self, session_id: str) -> Path | None:
         projects = self.root() / "projects"
@@ -1722,7 +1835,11 @@ def preview_command(args: argparse.Namespace) -> int:
     if adapter is None:
         print(f"unknown source: {args.source}", file=sys.stderr)
         return 1
-    text = adapter.preview(args.id)
+    match = getattr(args, "match", "") or ""
+    if match and isinstance(adapter, ClaudeAdapter):
+        text = adapter.preview(args.id, match=match)
+    else:
+        text = adapter.preview(args.id)
     sys.stdout.write(text)
     if text and not text.endswith("\n"):
         sys.stdout.write("\n")
@@ -2379,6 +2496,7 @@ def build_parser() -> argparse.ArgumentParser:
     preview = sub.add_parser("preview", help="print a session transcript")
     preview.add_argument("source")
     preview.add_argument("id")
+    preview.add_argument("--match", default="", help="open the transcript at the first turn holding these words")
     preview.set_defaults(func=preview_command)
 
     export = sub.add_parser("export", help="print a pasteable transcript")

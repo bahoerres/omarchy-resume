@@ -674,7 +674,12 @@ Item {
     command: {
       var row = root.currentRow()
       if (!row) return ["true"]
-      return [root.resumeBin, "preview", row.source, row.sessionId]
+      var args = [root.resumeBin, "preview", row.source, row.sessionId]
+      if (row.matchText && root.filterText.trim().length >= 2) {
+        args.push("--match")
+        args.push(root.filterText.trim())
+      }
+      return args
     }
     stdout: StdioCollector {
       waitForEnd: true
