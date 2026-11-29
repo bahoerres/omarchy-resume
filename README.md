@@ -140,6 +140,7 @@ primary filter.
 | Ctrl+Y / Ctrl+C / Shift+Enter | Copy the transcript |
 | Ctrl+O | Open in another installed agent |
 | Ctrl+R | Rescan sessions (ignore the on-disk index) |
+| Ctrl+S | Show or fold scheduled runs (headless `claude -p` sessions), folded into one row by default |
 | Enter | Resume the selected session (in Herdr when a session is running) |
 | Esc | Clear the filter, close the Herdr prompt, or close |
 

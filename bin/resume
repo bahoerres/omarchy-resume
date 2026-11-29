@@ -525,7 +525,7 @@ def signature_mtime_ns(signature: list[list[Any]]) -> int:
 
 class SessionIndex:
     # Bump when a summary's contents change, so stale cached records are dropped.
-    VERSION = 2
+    VERSION = 3
 
     def __init__(self, path: Path):
         self.path = path
@@ -752,6 +752,7 @@ class ClaudeAdapter(Adapter):
         cwd = decode_dashed_path(path.parent.name)
         title = ""
         recorded = ""
+        automated: bool | None = None
         model = ""
         count = 0
         for obj in iter_jsonl(path, max_lines=80, max_bytes=96_000):
@@ -765,6 +766,13 @@ class ClaudeAdapter(Adapter):
             elif kind == "ai-title" and not recorded:
                 recorded = str(obj.get("aiTitle") or "")
             if kind == "user":
+                if automated is None:
+                    # A headless run (`claude -p`, a scheduled job) enters through
+                    # the SDK with no person behind the first prompt. Phone and
+                    # desktop-app sessions also use the SDK but are marked human.
+                    origin = obj.get("origin") if isinstance(obj.get("origin"), dict) else {}
+                    human = origin.get("kind") == "human" or obj.get("turnOrigin") == "human"
+                    automated = obj.get("entrypoint") == "sdk-cli" and not human
                 text = extract_text(obj.get("message") or obj)
                 if text and not looks_like_system(text) and not title:
                     title = text
@@ -778,7 +786,7 @@ class ClaudeAdapter(Adapter):
         stamp, iso = mtime_iso(path)
         first_prompt = title
         title = claude_recorded_title(path, recorded) or first_prompt or project_from_cwd(cwd) or session_id
-        return session_record(
+        record = session_record(
             source=self.id,
             session_id=session_id,
             title=title,
@@ -791,6 +799,8 @@ class ClaudeAdapter(Adapter):
             snippet=first_prompt or title,
             source_path=str(path),
         )
+        record["automated"] = bool(automated)
+        return record
 
     def preview(
         self,

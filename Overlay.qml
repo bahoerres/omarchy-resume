@@ -28,6 +28,8 @@ Item {
   property var contentMatches: []
   property string searchQuery: ""
   property bool searchAgain: false
+  // Headless runs (scheduled jobs, `claude -p`) fold into one row until shown.
+  property bool showAutomated: false
   property string groupBy: "date"
   property int selectedIndex: 0
   property bool cursorActive: false
@@ -198,6 +200,7 @@ Item {
         updatedAtMs: flat.updatedAtMs,
         updatedLabel: flat.updatedLabel,
         matchText: "",
+        automated: filtered[i].automated === true,
         mark: String(filtered[i].mark || markFor(root.payload.sources, flat.source))
       })
     }
@@ -236,9 +239,25 @@ Item {
           updatedAtMs: cflat.updatedAtMs,
           updatedLabel: cflat.updatedLabel,
           matchText: String(hit.matchText || ""),
+          automated: base.automated === true,
           mark: String(base.mark || markFor(root.payload.sources, cflat.source))
         })
       }
+    }
+
+    // Fold headless runs out of both lists; one row at the end stands for them.
+    var folded = []
+    if (!root.showAutomated) {
+      var unfolded = function(list) {
+        var kept = []
+        for (var f = 0; f < list.length; f++) {
+          if (list[f].automated) folded.push(list[f])
+          else kept.push(list[f])
+        }
+        return kept
+      }
+      rows = unfolded(rows)
+      contentRows = unfolded(contentRows)
     }
 
     if (root.groupBy === "project") {
@@ -304,6 +323,30 @@ Item {
       })
     }
 
+    if (folded.length > 0) {
+      var newest = 0
+      for (var n = 0; n < folded.length; n++) newest = Math.max(newest, folded[n].updatedAtMs)
+      // No sessionId: Enter on this row unfolds the runs, it resumes nothing.
+      displayModel.append({
+        sessionId: "",
+        source: "scheduled",
+        title: folded.length + (folded.length === 1 ? " scheduled run" : " scheduled runs"),
+        cwd: "",
+        project: "",
+        projectKey: "",
+        projectLabel: "",
+        modelName: "",
+        snippet: "",
+        messageCount: 0,
+        updatedAtMs: newest,
+        updatedLabel: "latest " + Resume.relativeTime(newest, root.nowMs),
+        dayGroup: "Scheduled",
+        showDayHeader: true,
+        matchText: "Enter or Ctrl+S to show",
+        mark: ""
+      })
+    }
+
     if (displayModel.count === 0) selectedIndex = 0
     else if (selectedIndex >= displayModel.count) selectedIndex = displayModel.count - 1
     else if (selectedIndex < 0) selectedIndex = 0
@@ -349,6 +392,11 @@ Item {
     // A slower answer for text the person has since changed is stale.
     if (!data || String(data.query || "") !== root.filterText.trim()) return
     root.contentMatches = data.sessions || []
+    root.rebuildDisplay()
+  }
+
+  function toggleAutomated() {
+    root.showAutomated = !root.showAutomated
     root.rebuildDisplay()
   }
 
@@ -440,6 +488,10 @@ Item {
   function activateIndex(index) {
     if (index < 0 || index >= displayModel.count) return
     root.selectedIndex = index
+    if (!displayModel.get(index).sessionId) {
+      root.toggleAutomated()
+      return
+    }
     root.requestLaunch("resume", "")
   }
 
@@ -673,7 +725,7 @@ Item {
     id: previewProc
     command: {
       var row = root.currentRow()
-      if (!row) return ["true"]
+      if (!row || !row.sessionId) return ["true"]
       var args = [root.resumeBin, "preview", row.source, row.sessionId]
       if (row.matchText && root.filterText.trim().length >= 2) {
         args.push("--match")
@@ -782,6 +834,9 @@ Item {
             event.accepted = true
           } else if (event.key === Qt.Key_R && (event.modifiers & Qt.ControlModifier)) {
             root.refresh(true)
+            event.accepted = true
+          } else if (event.key === Qt.Key_S && (event.modifiers & Qt.ControlModifier)) {
+            root.toggleAutomated()
             event.accepted = true
           } else if (event.key === Qt.Key_Up || (event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_P || event.key === Qt.Key_K)) {
             root.select(-1)
@@ -1394,8 +1449,8 @@ Item {
                 : (root.handoffOpen
                   ? "Enter:start there  |  ←→:pick agent  |  Esc:cancel"
                   : (root.herdrRunning
-                    ? "Enter:resume in Herdr  |  Tab:change grouping (" + root.groupBy + ")  |  Ctrl+Y:copy  |  Ctrl+O:open in  |  Esc:close"
-                    : "Enter:resume  |  Tab:change grouping (" + root.groupBy + ")  |  Ctrl+Y:copy  |  Ctrl+O:open in  |  Esc:close"))))
+                    ? "Enter:resume in Herdr  |  Tab:change grouping (" + root.groupBy + ")  |  Ctrl+S:" + (root.showAutomated ? "fold" : "show") + " scheduled  |  Ctrl+Y:copy  |  Ctrl+O:open in  |  Esc:close"
+                    : "Enter:resume  |  Tab:change grouping (" + root.groupBy + ")  |  Ctrl+S:" + (root.showAutomated ? "fold" : "show") + " scheduled  |  Ctrl+Y:copy  |  Ctrl+O:open in  |  Esc:close"))))
           color: (root.statusText || root.loading) ? Commons.Color.accent : root.foreground
           opacity: (root.statusText || root.loading) ? 0.85 : 0.42
           font.family: root.fontFamily

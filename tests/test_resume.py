@@ -549,6 +549,17 @@ class ClaudeTitleAndMatchTest(unittest.TestCase):
             self.assertEqual(record["title"], "My rename")
             self.assertEqual(record["snippet"], "what is the first real prompt")
 
+    def test_headless_runs_are_marked_automated_but_phone_sessions_are_not(self) -> None:
+        cases = [
+            ({"entrypoint": "sdk-cli", "turnOrigin": "sdk"}, True),
+            ({"entrypoint": "sdk-cli", "turnOrigin": "human", "origin": {"kind": "human"}}, False),
+            ({"entrypoint": "cli", "origin": {"kind": "human"}}, False),
+        ]
+        for extra, expected in cases:
+            with tempfile.TemporaryDirectory() as raw:
+                path = self.write_session(Path(raw), [{**self.user("run the nightly check"), **extra}])
+                self.assertEqual(R.ClaudeAdapter()._summarize(path)["automated"], expected, extra)
+
     def test_preview_opens_one_turn_before_the_match(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             records = [self.user(f"filler turn {n}") for n in range(30)]
