@@ -23,6 +23,11 @@ Item {
   property string filterText: ""
   property string sourceFilter: ""
   property string cwdFilter: ""
+  // Sessions whose conversation text matches the filter (from `resume search`,
+  // which asks Atuin). Shown under the title matches; empty without Atuin.
+  property var contentMatches: []
+  property string searchQuery: ""
+  property bool searchAgain: false
   property string groupBy: "date"
   property int selectedIndex: 0
   property bool cursorActive: false
@@ -67,6 +72,8 @@ Item {
     root.filterText = incoming.query
     root.sourceFilter = incoming.source
     root.cwdFilter = incoming.cwd
+    root.contentMatches = []
+    root.scheduleContentSearch()
     // Kick the scan before the rest of the overlay work so it overlaps layout.
     root.refresh(false)
     root.refreshHerdrStatus()
@@ -92,6 +99,10 @@ Item {
     root.herdrPromptOpen = false
     root.pendingAction = ""
     root.pendingAgent = ""
+    searchTimer.stop()
+    searchProc.running = false
+    root.searchAgain = false
+    root.contentMatches = []
     listProc.running = false
     previewProc.running = false
     herdrStatusProc.running = false
@@ -186,8 +197,48 @@ Item {
         messageCount: flat.messageCount,
         updatedAtMs: flat.updatedAtMs,
         updatedLabel: flat.updatedLabel,
+        matchText: "",
         mark: String(filtered[i].mark || markFor(root.payload.sources, flat.source))
       })
+    }
+
+    // Conversation-text matches that the title filter did not already find.
+    var contentRows = []
+    if (root.filterText.trim().length >= 2 && root.contentMatches.length > 0) {
+      var have = ({})
+      for (var h = 0; h < filtered.length; h++) have[filtered[h].source + "\n" + filtered[h].id] = true
+      var loaded = ({})
+      for (var l = 0; l < root.payload.sessions.length; l++) {
+        var known = root.payload.sessions[l]
+        loaded[known.source + "\n" + known.id] = known
+      }
+      for (var c = 0; c < root.contentMatches.length; c++) {
+        var hit = root.contentMatches[c]
+        var key = hit.source + "\n" + hit.id
+        if (have[key]) continue
+        if (root.sourceFilter && hit.source !== root.sourceFilter) continue
+        if (root.cwdFilter && hit.cwd !== root.cwdFilter) continue
+        have[key] = true
+        // Prefer the loaded record: it has the agent's own title.
+        var base = loaded[key] || hit
+        var cflat = Resume.flattenSession(base, root.nowMs)
+        contentRows.push({
+          sessionId: cflat.sessionId,
+          source: cflat.source,
+          title: cflat.title,
+          cwd: cflat.cwd,
+          project: cflat.project,
+          projectKey: String(base.projectKey || cflat.projectKey || cflat.cwd),
+          projectLabel: String(base.projectLabel || cflat.projectLabel || cflat.project || cflat.cwd),
+          modelName: cflat.modelName,
+          snippet: cflat.snippet,
+          messageCount: cflat.messageCount,
+          updatedAtMs: cflat.updatedAtMs,
+          updatedLabel: cflat.updatedLabel,
+          matchText: String(hit.matchText || ""),
+          mark: String(base.mark || markFor(root.payload.sources, cflat.source))
+        })
+      }
     }
 
     if (root.groupBy === "project") {
@@ -225,9 +276,32 @@ Item {
         updatedLabel: row.updatedLabel,
         dayGroup: group,
         showDayHeader: group !== lastGroup,
+        matchText: "",
         mark: row.mark
       })
       lastGroup = group
+    }
+
+    for (var m = 0; m < contentRows.length; m++) {
+      var crow = contentRows[m]
+      displayModel.append({
+        sessionId: crow.sessionId,
+        source: crow.source,
+        title: crow.title,
+        cwd: crow.cwd,
+        project: crow.project,
+        projectKey: crow.projectKey,
+        projectLabel: crow.projectLabel,
+        modelName: crow.modelName,
+        snippet: crow.snippet,
+        messageCount: crow.messageCount,
+        updatedAtMs: crow.updatedAtMs,
+        updatedLabel: crow.updatedLabel,
+        dayGroup: "Found in conversation",
+        showDayHeader: m === 0,
+        matchText: crow.matchText,
+        mark: crow.mark
+      })
     }
 
     if (displayModel.count === 0) selectedIndex = 0
@@ -246,6 +320,35 @@ Item {
     root.selectedIndex = 0
     root.cursorActive = true
     root.disarmPointer()
+    root.scheduleContentSearch()
+    root.rebuildDisplay()
+  }
+
+  function scheduleContentSearch() {
+    if (root.filterText.trim().length < 2) {
+      searchTimer.stop()
+      root.contentMatches = []
+      return
+    }
+    searchTimer.restart()
+  }
+
+  function runContentSearch() {
+    if (!root.opened) return
+    if (searchProc.running) {
+      root.searchAgain = true
+      return
+    }
+    root.searchQuery = root.filterText.trim()
+    searchProc.running = true
+  }
+
+  function applyContentMatches(raw) {
+    var data = null
+    try { data = JSON.parse(raw) } catch (e) { return }
+    // A slower answer for text the person has since changed is stale.
+    if (!data || String(data.query || "") !== root.filterText.trim()) return
+    root.contentMatches = data.sessions || []
     root.rebuildDisplay()
   }
 
@@ -529,6 +632,29 @@ Item {
       if (code !== 0 && root.opened) {
         root.loading = false
         root.errorText = "Could not read sessions"
+      }
+    }
+  }
+
+  Timer {
+    id: searchTimer
+    interval: 140
+    repeat: false
+    onTriggered: root.runContentSearch()
+  }
+
+  Process {
+    id: searchProc
+    command: [root.resumeBin, "search", "--limit", "40", "--", root.searchQuery]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyContentMatches(text)
+    }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function(code) {
+      if (root.searchAgain) {
+        root.searchAgain = false
+        root.runContentSearch()
       }
     }
   }
@@ -892,6 +1018,7 @@ Item {
                   required property string dayGroup
                   required property bool showDayHeader
                   required property string mark
+                  required property string matchText
                   required property int messageCount
 
                   readonly property bool hasCursor: root.cursorActive && index === root.selectedIndex
@@ -979,7 +1106,9 @@ Item {
 
                         Text {
                           width: parent.width
-                          text: [row.project || row.cwd, row.updatedLabel, row.messageCount ? row.messageCount + " turns" : ""].filter(function(part) { return part && part.length }).join("  ·  ")
+                          text: row.matchText.length > 0
+                            ? row.updatedLabel + "  ·  " + row.matchText
+                            : [row.project || row.cwd, row.updatedLabel, row.messageCount ? row.messageCount + " turns" : ""].filter(function(part) { return part && part.length }).join("  ·  ")
                           color: root.foreground
                           opacity: 0.52
                           font.family: root.fontFamily

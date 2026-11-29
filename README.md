@@ -30,6 +30,21 @@ omarchy-shell shell toggle anagrius.resume
 Or press Super+Alt+A after the binding below is in place. The Omarchy menu
 gains a **Trigger > Resume AI Session** entry as well.
 
+## Searching inside conversations
+
+Typing filters on titles, folders and agents, as before. With
+[Atuin](https://atuin.sh) installed and thread capture on
+(`atuin config enable threads`, then `atuin threads import` once), the same
+text is also searched across the full conversations, and those sessions appear
+under **Found in conversation** with the matching passage on the second line.
+
+Atuin matches whole words, so a half-typed last word is ignored until it is
+finished. Without Atuin the overlay behaves exactly as it did.
+
+```
+resume search "idle lock flicker"
+```
+
 ## Why it hooks into Omarchy agents
 
 Omarchy already has a registration path for coding agents:

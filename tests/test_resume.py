@@ -480,5 +480,50 @@ class CliSmokeTest(unittest.TestCase):
         self.assertIn("sources", data)
 
 
+class AtuinSearchTest(unittest.TestCase):
+    """`search` maps Atuin's thread hits onto the picker's session shape."""
+
+    HITS = [
+        {
+            "session": {
+                "harness": "claude-code",
+                "session_id": "aaaa-1111",
+                "cwd": "/tmp/proj",
+                "model": "m",
+                "updated_at": "2026-11-29T15:00:00+00:00",
+                "message_count": 7,
+                "preview": "first question\nsecond line",
+            },
+            "preview": {"text": "…the matched   words here", "matches": [[5, 12]]},
+        },
+        # Same session twice and an agent the picker has no adapter for: both dropped.
+        {"session": {"harness": "claude-code", "session_id": "aaaa-1111"}, "preview": {"text": "dup"}},
+        {"session": {"harness": "mystery", "session_id": "bbbb-2222"}, "preview": {"text": "x"}},
+    ]
+
+    def run_search(self, body: str, query: str) -> list[dict]:
+        with tempfile.TemporaryDirectory() as raw:
+            stub = Path(raw) / "atuin"
+            stub.write_text("#!/bin/sh\ncat <<'EOF'\n" + body + "\nEOF\n", encoding="utf-8")
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+            real = R.which
+            R.which = lambda name: str(stub) if name == "atuin" else real(name)
+            try:
+                return R.atuin_search(query, 10)
+            finally:
+                R.which = real
+
+    def test_maps_and_dedupes_hits(self) -> None:
+        found = self.run_search(json.dumps(self.HITS), "matched words")
+        self.assertEqual([(item["source"], item["id"]) for item in found], [("claude", "aaaa-1111")])
+        self.assertEqual(found[0]["matchText"], "…the matched words here")
+        self.assertEqual(found[0]["cwd"], "/tmp/proj")
+        self.assertEqual(found[0]["messageCount"], 7)
+
+    def test_bad_output_and_short_query_mean_no_matches(self) -> None:
+        self.assertEqual(self.run_search("not json", "matched words"), [])
+        self.assertEqual(self.run_search(json.dumps(self.HITS), "m"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
