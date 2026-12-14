@@ -71,6 +71,9 @@ PREVIEW_TURNS = 24
 EXPORT_TURNS = 80
 EXPORT_CHARS = 4000
 CLAUDE_TURN_LINE = re.compile(r'"type":\s*"(?:user|assistant)"')
+CLAUDE_HEAD_LINE = re.compile(r'"type":\s*"(?:user|assistant|custom-title|ai-title)"')
+PI_TURN_LINE = re.compile(r'"role":\s*"(?:user|assistant)"')
+PI_HEAD_LINE = re.compile(r'"type":\s*"(?:session|model_change)"|"role":\s*"(?:user|assistant)"')
 HANDOFF_INLINE_CHARS = 12000
 HANDOFF_TTL_SECONDS = 24 * 60 * 60
 
@@ -94,12 +97,20 @@ def read_json(path: Path) -> Any:
         return None
 
 
-def iter_jsonl(path: Path, max_lines: int = 0, max_bytes: int = 0) -> Iterator[Any]:
+def iter_jsonl(
+    path: Path, max_lines: int = 0, max_bytes: int = 0, only: re.Pattern[str] | None = None
+) -> Iterator[Any]:
+    """Records of a JSONL file. With `only`, a line that does not match is
+    skipped unparsed and does not count against the limits: agents put bulky
+    bookkeeping at the top of a transcript, which would otherwise use up the
+    budget before the first prompt."""
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             seen = 0
             read = 0
             for line in handle:
+                if only is not None and not only.search(line):
+                    continue
                 if max_bytes and read >= max_bytes:
                     break
                 read += len(line)
@@ -555,7 +566,7 @@ def signature_mtime_ns(signature: list[list[Any]]) -> int:
 
 class SessionIndex:
     # Bump when a summary's contents change, so stale cached records are dropped.
-    VERSION = 4
+    VERSION = 5
 
     def __init__(self, path: Path):
         self.path = path
@@ -796,11 +807,16 @@ class ClaudeAdapter(Adapter):
         automated: bool | None = None
         model = ""
         count = 0
-        for obj in iter_jsonl(path, max_lines=80, max_bytes=96_000):
+        launched = False
+        for obj in iter_jsonl(path, max_lines=80, max_bytes=96_000, only=CLAUDE_HEAD_LINE):
             if not isinstance(obj, dict):
                 continue
             session_id = str(obj.get("sessionId") or session_id)
-            cwd = str(obj.get("cwd") or cwd)
+            if not launched and obj.get("cwd"):
+                # Where the session started, which is the folder it resumes from.
+                # Later records follow the shell as it changes directory.
+                cwd = str(obj["cwd"])
+                launched = True
             kind = obj.get("type")
             if kind == "custom-title":
                 recorded = str(obj.get("customTitle") or recorded)
@@ -873,27 +889,15 @@ class ClaudeAdapter(Adapter):
     def _turns(path: Path) -> Iterator[tuple[str, str]]:
         """Each spoken turn of a transcript, in order, as (role, text).
 
-        Lines are parsed only if they look like a turn. Claude opens a transcript
-        with hundreds of kilobytes of bookkeeping records, so a byte budget on the
-        file runs out before the first reply.
+        No byte budget: it would run out on the bookkeeping records Claude
+        writes at the top of a transcript, before the first reply.
         """
-        try:
-            handle = path.open("r", encoding="utf-8", errors="replace")
-        except OSError:
-            return
-        with handle:
-            for line in handle:
-                if not CLAUDE_TURN_LINE.search(line):
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(obj, dict) or obj.get("type") not in {"user", "assistant"} or "toolUseResult" in obj:
-                    continue
-                text = extract_text(obj.get("message") or obj)
-                if text and not looks_like_system(text):
-                    yield (str(obj["type"]), text)
+        for obj in iter_jsonl(path, only=CLAUDE_TURN_LINE):
+            if not isinstance(obj, dict) or obj.get("type") not in {"user", "assistant"} or "toolUseResult" in obj:
+                continue
+            text = extract_text(obj.get("message") or obj)
+            if text and not looks_like_system(text):
+                yield (str(obj["type"]), text)
 
     def _preview_around(self, path: Path, words: list[str], max_turns: int, max_chars: int) -> str:
         """The transcript from just before the first turn that holds every word.
@@ -1151,7 +1155,7 @@ class PiAdapter(Adapter):
         title = ""
         model = ""
         count = 0
-        for obj in iter_jsonl(path, max_lines=60, max_bytes=80_000):
+        for obj in iter_jsonl(path, max_lines=60, max_bytes=80_000, only=PI_HEAD_LINE):
             if not isinstance(obj, dict):
                 continue
             kind = obj.get("type")
@@ -1171,6 +1175,11 @@ class PiAdapter(Adapter):
                     count += 1
                     if not title and role in {"", "user"}:
                         title = text
+        try:
+            # Prompts in the whole transcript, as for Claude, not turns in the window.
+            count = path.read_bytes().count(b'"role":"user"')
+        except OSError:
+            pass
         if not session_id:
             # 2026-08-11T09-42-40-025Z_<uuid>.jsonl
             stem = path.stem
@@ -1194,20 +1203,18 @@ class PiAdapter(Adapter):
         if path is None:
             return ""
         turns: list[tuple[str, str]] = []
-        for obj in iter_jsonl(path, max_lines=400, max_bytes=400_000):
-            if not isinstance(obj, dict) or obj.get("type") != "message":
+        # Only what was said: Pi stores its system prompt and every tool result as
+        # messages too, and those are neither You nor Agent.
+        for obj in iter_jsonl(path, only=PI_TURN_LINE):
+            message = obj.get("message") if isinstance(obj, dict) else None
+            if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
                 continue
-            message = obj.get("message")
-            role = "user"
-            text = extract_text(message or obj)
-            if isinstance(message, dict):
-                role = str(message.get("role") or "user")
-                text = extract_text(message) or text
+            text = extract_text(message)
             if not text or looks_like_system(text):
                 continue
-            if role not in {"user", "assistant"}:
-                role = "assistant" if role in {"model", "agent"} else "user"
-            turns.append((role, text))
+            turns.append((str(message["role"]), text))
+            if len(turns) >= max_turns:
+                break
         return format_turns(turns, max_turns=max_turns, max_chars=max_chars)
 
     def _path_for(self, session_id: str) -> Path | None:

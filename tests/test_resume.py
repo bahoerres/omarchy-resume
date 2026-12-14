@@ -633,6 +633,59 @@ class ClaudeTitleAndMatchTest(unittest.TestCase):
                 self.assertIn("the second prompt", adapter.preview("sess-1"))
                 self.assertNotIn("the second prompt", adapter.preview("sess-1", max_turns=1))
 
+    def test_list_finds_the_first_prompt_past_bulky_bookkeeping_records(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            bulk = {"type": "attachment", "attachment": {"content": "x" * 200_000}}
+            headless = {**self.user("run the nightly check"), "entrypoint": "sdk-cli", "turnOrigin": "sdk"}
+            record = R.ClaudeAdapter()._summarize(self.write_session(Path(raw), [bulk, headless]))
+            self.assertEqual(record["snippet"], "run the nightly check")
+            self.assertTrue(record["automated"])
+
+    def test_session_folder_is_where_it_started(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            moved = {**self.user("after a cd"), "cwd": "/tmp/proj/sub"}
+            record = R.ClaudeAdapter()._summarize(self.write_session(Path(raw), [self.user("start"), moved]))
+            self.assertEqual(record["cwd"], "/tmp/proj")
+
+
+class PiTranscriptTest(unittest.TestCase):
+    def message(self, role: str, content: object) -> dict:
+        return {"type": "message", "message": {"role": role, "content": content}}
+
+    def write_session(self, root: Path) -> Path:
+        records = [
+            {"type": "session", "id": "pi-1", "cwd": "/tmp/proj"},
+            self.message("system", "SYSTEM PROMPT " + "x" * 200_000),
+            self.message("user", [{"type": "text", "text": "what is in my inbox"}]),
+            self.message("assistant", [{"type": "thinking", "thinking": "PRIVATE"}, {"type": "toolCall", "name": "bash"}]),
+            self.message("toolResult", [{"type": "text", "text": "TOOL OUTPUT TEXT"}]),
+            self.message("assistant", [{"type": "text", "text": "Three unread messages."}]),
+            self.message("user", [{"type": "text", "text": "thanks"}]),
+        ]
+        folder = root / "sessions" / "--tmp-proj--"
+        folder.mkdir(parents=True)
+        path = folder / "2026-12-13T00-00-00-000Z_pi-1.jsonl"
+        path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records), encoding="utf-8")
+        return path
+
+    def test_list_reads_past_the_system_prompt_and_counts_prompts(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            record = R.PiAdapter()._summarize(self.write_session(Path(raw)))
+            self.assertEqual(record["title"], "what is in my inbox")
+            self.assertEqual(record["messageCount"], 2)
+
+    def test_preview_is_the_conversation_without_tool_output(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as raw:
+            path = self.write_session(Path(raw))
+            adapter = R.PiAdapter()
+            with mock.patch.object(adapter, "_path_for", return_value=path):
+                self.assertEqual(
+                    adapter.preview("pi-1"),
+                    "You\nwhat is in my inbox\n\nAgent\nThree unread messages.\n\nYou\nthanks",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
