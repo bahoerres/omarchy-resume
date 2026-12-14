@@ -621,6 +621,18 @@ class ClaudeTitleAndMatchTest(unittest.TestCase):
             self.assertNotIn("filler turn 29", text)
             self.assertEqual(adapter._preview_around(path, ["absent"], 24, 1200), "")
 
+    def test_preview_reads_past_bulky_bookkeeping_records(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as raw:
+            bulk = {"type": "attachment", "attachment": {"content": "x" * 500_000}}
+            records = [self.user("the first prompt"), bulk, self.user("the second prompt")]
+            path = self.write_session(Path(raw), records)
+            adapter = R.ClaudeAdapter()
+            with mock.patch.object(adapter, "_path_for", return_value=path):
+                self.assertIn("the second prompt", adapter.preview("sess-1"))
+                self.assertNotIn("the second prompt", adapter.preview("sess-1", max_turns=1))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -70,6 +70,7 @@ TITLE_LEN = 88
 PREVIEW_TURNS = 24
 EXPORT_TURNS = 80
 EXPORT_CHARS = 4000
+CLAUDE_TURN_LINE = re.compile(r'"type":\s*"(?:user|assistant)"')
 HANDOFF_INLINE_CHARS = 12000
 HANDOFF_TTL_SECONDS = 24 * 60 * 60
 
@@ -862,34 +863,27 @@ class ClaudeAdapter(Adapter):
             if around:
                 return around
         turns: list[tuple[str, str]] = []
-        for obj in iter_jsonl(path, max_lines=400, max_bytes=400_000):
-            if not isinstance(obj, dict):
-                continue
-            kind = obj.get("type")
-            if kind not in {"user", "assistant"} or "toolUseResult" in obj:
-                continue
-            text = extract_text(obj.get("message") or obj)
-            if not text or looks_like_system(text):
-                continue
-            turns.append((kind, text))
+        for turn in self._turns(path):
+            turns.append(turn)
+            if len(turns) >= max_turns:
+                break
         return format_turns(turns, max_turns=max_turns, max_chars=max_chars)
 
-    def _preview_around(self, path: Path, words: list[str], max_turns: int, max_chars: int) -> str:
-        """The transcript from just before the first turn that holds every word.
+    @staticmethod
+    def _turns(path: Path) -> Iterator[tuple[str, str]]:
+        """Each spoken turn of a transcript, in order, as (role, text).
 
-        Reads the whole file, unlike the plain preview, because the match can be
-        anywhere. Lines are parsed only if they look like a turn: the bulky
-        bookkeeping records are skipped unread.
+        Lines are parsed only if they look like a turn. Claude opens a transcript
+        with hundreds of kilobytes of bookkeeping records, so a byte budget on the
+        file runs out before the first reply.
         """
-        turns: list[tuple[str, str]] = []
-        hit = -1
         try:
             handle = path.open("r", encoding="utf-8", errors="replace")
         except OSError:
-            return ""
+            return
         with handle:
             for line in handle:
-                if '"type":"user"' not in line and '"type":"assistant"' not in line:
+                if not CLAUDE_TURN_LINE.search(line):
                     continue
                 try:
                     obj = json.loads(line)
@@ -898,18 +892,28 @@ class ClaudeAdapter(Adapter):
                 if not isinstance(obj, dict) or obj.get("type") not in {"user", "assistant"} or "toolUseResult" in obj:
                     continue
                 text = extract_text(obj.get("message") or obj)
-                if not text or looks_like_system(text):
-                    continue
-                if hit < 0:
-                    spot = match_position(text, words)
-                    if spot >= 0:
-                        hit = len(turns)
-                        if spot > max_chars // 2:
-                            # Keep the passage inside the clipped turn.
-                            text = "…" + text[max(0, spot - max_chars // 4):]
-                turns.append((str(obj["type"]), text))
-                if hit >= 0 and len(turns) - hit >= max_turns:
-                    break
+                if text and not looks_like_system(text):
+                    yield (str(obj["type"]), text)
+
+    def _preview_around(self, path: Path, words: list[str], max_turns: int, max_chars: int) -> str:
+        """The transcript from just before the first turn that holds every word.
+
+        Reads on past the opening turns, unlike the plain preview, because the
+        match can be anywhere.
+        """
+        turns: list[tuple[str, str]] = []
+        hit = -1
+        for role, text in self._turns(path):
+            if hit < 0:
+                spot = match_position(text, words)
+                if spot >= 0:
+                    hit = len(turns)
+                    if spot > max_chars // 2:
+                        # Keep the passage inside the clipped turn.
+                        text = "…" + text[max(0, spot - max_chars // 4):]
+            turns.append((role, text))
+            if hit >= 0 and len(turns) - hit >= max_turns:
+                break
         if hit < 0:
             return ""
         start = max(0, hit - 1)
